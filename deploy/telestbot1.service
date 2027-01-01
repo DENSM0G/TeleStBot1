@@ -7,12 +7,13 @@ Wants=network-online.target
 Type=simple
 User=stickerbot
 Group=stickerbot
+CacheDirectory=telestbot1
+Environment=TMPDIR=/var/cache/telestbot1
 EnvironmentFile=/etc/telestbot1/bot.env
 ExecStart=/usr/local/bin/telestbot1
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
-PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 

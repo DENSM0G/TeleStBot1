@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,115 @@ var (
 	reSetName = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 )
 
+type packTask struct {
+	chatID    int64
+	setName   string
+	statusID  int64
+}
+
+// turboController manages dynamic worker concurrency and ffmpeg runtime parameters.
+// Activating turbo mode immediately unblocks waiting workers even mid-pack.
+type turboController struct {
+	mu           sync.Mutex
+	cond         *sync.Cond
+	baseConc     int
+	turboConc    int
+	baseThreads  int
+	turboThreads int
+	fastPreset   bool
+	until        time.Time
+	active       int
+}
+
+func newTurboController(cfg *config.Config) *turboController {
+	tc := &turboController{
+		baseConc:     cfg.Concurrency,
+		turboConc:    cfg.TurboConcurrency,
+		baseThreads:  cfg.FFmpegThreads,
+		turboThreads: cfg.TurboFFmpegThreads,
+		fastPreset:   cfg.TurboFastPreset,
+	}
+	tc.cond = sync.NewCond(&tc.mu)
+	return tc
+}
+
+func (tc *turboController) isTurboLocked() bool {
+	return !tc.until.IsZero() && time.Now().Before(tc.until)
+}
+
+func (tc *turboController) limitLocked() int {
+	if tc.isTurboLocked() {
+		return tc.turboConc
+	}
+	return tc.baseConc
+}
+
+func (tc *turboController) Enable(d time.Duration) {
+	tc.mu.Lock()
+	tc.until = time.Now().Add(d)
+	tc.cond.Broadcast()
+	tc.mu.Unlock()
+}
+
+func (tc *turboController) Disable() {
+	tc.mu.Lock()
+	tc.until = time.Time{}
+	tc.cond.Broadcast()
+	tc.mu.Unlock()
+}
+
+func (tc *turboController) Status() (active bool, remaining time.Duration) {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.isTurboLocked() {
+		return true, time.Until(tc.until)
+	}
+	return false, 0
+}
+
+func (tc *turboController) Acquire(ctx context.Context) (converter.RuntimeOpts, error) {
+	stop := context.AfterFunc(ctx, func() {
+		tc.mu.Lock()
+		tc.cond.Broadcast()
+		tc.mu.Unlock()
+	})
+	defer stop()
+
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+
+	for tc.active >= tc.limitLocked() {
+		if ctx.Err() != nil {
+			return converter.RuntimeOpts{}, ctx.Err()
+		}
+		tc.cond.Wait()
+	}
+	if ctx.Err() != nil {
+		return converter.RuntimeOpts{}, ctx.Err()
+	}
+
+	tc.active++
+	if tc.isTurboLocked() {
+		return converter.RuntimeOpts{
+			FFmpegThreads: tc.turboThreads,
+			FastPreset:    tc.fastPreset,
+		}, nil
+	}
+	return converter.RuntimeOpts{
+		FFmpegThreads: tc.baseThreads,
+		FastPreset:    false,
+	}, nil
+}
+
+func (tc *turboController) Release() {
+	tc.mu.Lock()
+	if tc.active > 0 {
+		tc.active--
+	}
+	tc.cond.Signal()
+	tc.mu.Unlock()
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("[TeleStBot1] ")
@@ -36,11 +146,14 @@ func main() {
 		log.Fatalf("config error: %v", err)
 	}
 
+	cleanupStaleTempDirs()
+
 	client, err := tg.NewClient(cfg.BotToken, cfg.ProxyURL)
 	if err != nil {
 		log.Fatalf("telegram client init error: %v", err)
 	}
 	conv := converter.New(cfg)
+	turbo := newTurboController(cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -50,12 +163,25 @@ func main() {
 		log.Printf("warning: failed to drop pending updates: %v", err)
 	}
 
-	// Process one sticker pack at a time to keep CPU/RAM footprint predictable
-	packSem := make(chan struct{}, 1)
-	var wg sync.WaitGroup
+	packQueue := make(chan packTask, 128)
+	var pendingCount atomic.Int64
+	var queueWg sync.WaitGroup
 
-	log.Printf("bot started (merge_archives=%v, max_archive=%dMB, render_size=%d, concurrency=%d)",
-		cfg.MergeArchives, cfg.MaxArchiveMB, cfg.RenderSize, cfg.Concurrency)
+	queueWg.Add(1)
+	go func() {
+		defer queueWg.Done()
+		for task := range packQueue {
+			if ctx.Err() != nil {
+				pendingCount.Add(-1)
+				continue
+			}
+			handlePack(ctx, cfg, client, conv, turbo, task)
+			pendingCount.Add(-1)
+		}
+	}()
+
+	log.Printf("bot started (tmp=%s, merge_archives=%v, max_archive=%dMB, render_size=%d, concurrency=%d, turbo=%d, admins=%d)",
+		os.TempDir(), cfg.MergeArchives, cfg.MaxArchiveMB, cfg.RenderSize, cfg.Concurrency, cfg.TurboConcurrency, len(cfg.AdminUsers))
 
 	for {
 		if ctx.Err() != nil {
@@ -76,17 +202,34 @@ func main() {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
 			}
-			if u.Message == nil {
+			if u.Message == nil || u.Message.From == nil {
 				continue
 			}
 
 			msg := u.Message
-			if msg.From == nil || !cfg.IsUserAllowed(msg.From.ID) {
+			userID := msg.From.ID
+			text := strings.TrimSpace(msg.Text)
+
+			// /id is always logged so admins can easily look up IDs in journalctl
+			if strings.HasPrefix(strings.ToLower(text), "/id") {
+				log.Printf("/id requested by user_id=%d username=@%s", userID, msg.From.Username)
+				if cfg.IsUserAllowed(userID) {
+					_, _ = client.SendMessage(ctx, msg.Chat.ID, fmt.Sprintf("Your Telegram ID: %d", userID))
+				}
 				continue
 			}
 
-			text := strings.TrimSpace(msg.Text)
-			if strings.HasPrefix(text, "/start") || strings.HasPrefix(text, "/help") {
+			if !cfg.IsUserAllowed(userID) {
+				log.Printf("ignored message from unauthorized user_id=%d username=@%s", userID, msg.From.Username)
+				continue
+			}
+
+			// Hidden admin-only turbo mode trigger (processed immediately, bypassing pack queue)
+			if cfg.IsAdmin(userID) && handleTurboCommand(ctx, cfg, client, turbo, msg.Chat.ID, text) {
+				continue
+			}
+
+			if strings.HasPrefix(strings.ToLower(text), "/start") || strings.HasPrefix(strings.ToLower(text), "/help") {
 				_, _ = client.SendMessage(ctx, msg.Chat.ID,
 					"Send a sticker pack link (t.me/addstickers/..., t.me/addemoji/...) or forward any sticker from the pack — I will convert and send back ZIP archive(s).")
 				continue
@@ -99,23 +242,113 @@ func main() {
 				continue
 			}
 
-			wg.Add(1)
-			go func(chatID int64, setName string) {
-				defer wg.Done()
-				select {
-				case packSem <- struct{}{}:
-					defer func() { <-packSem }()
-				case <-ctx.Done():
-					return
-				}
-				handlePack(ctx, cfg, client, conv, chatID, setName)
-			}(msg.Chat.ID, packName)
+			pos := pendingCount.Add(1)
+			var initText string
+			if pos == 1 {
+				initText = fmt.Sprintf("Fetching sticker pack %s...", packName)
+			} else {
+				initText = fmt.Sprintf("Pack %s added to queue (position #%d). I will start automatically once previous packs finish.", packName, pos)
+			}
+
+			statusMsg, err := client.SendMessage(ctx, msg.Chat.ID, initText)
+			if err != nil {
+				pendingCount.Add(-1)
+				log.Printf("send status error: %v", err)
+				continue
+			}
+
+			select {
+			case packQueue <- packTask{
+				chatID:   msg.Chat.ID,
+				setName:  packName,
+				statusID: statusMsg.MessageID,
+			}:
+			default:
+				pendingCount.Add(-1)
+				_ = client.EditMessageText(ctx, msg.Chat.ID, statusMsg.MessageID, "Queue is currently full, please try again later.")
+			}
 		}
 	}
 
 	log.Println("shutting down, waiting for active tasks...")
-	wg.Wait()
+	close(packQueue)
+	queueWg.Wait()
 	log.Println("stopped cleanly")
+}
+
+func handleTurboCommand(
+	ctx context.Context,
+	cfg *config.Config,
+	client *tg.Client,
+	turbo *turboController,
+	chatID int64,
+	text string,
+) bool {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return false
+	}
+
+	cmd := strings.TrimPrefix(strings.ToLower(fields[0]), "/")
+	switch cmd {
+	case "быстрее", "faster", "turbo":
+	default:
+		return false
+	}
+
+	if len(fields) == 1 {
+		active, rem := turbo.Status()
+		if active {
+			_, _ = client.SendMessage(ctx, chatID, fmt.Sprintf(
+				"Turbo mode is ACTIVE (%s left; concurrency=%d, ffmpeg_threads=%d, fast_preset=%v).",
+				rem.Round(time.Second), cfg.TurboConcurrency, cfg.TurboFFmpegThreads, cfg.TurboFastPreset))
+		} else {
+			_, _ = client.SendMessage(ctx, chatID, fmt.Sprintf(
+				"Turbo mode is OFF (normal: concurrency=%d, ffmpeg_threads=%d). Usage: faster <minutes> or faster 0.",
+				cfg.Concurrency, cfg.FFmpegThreads))
+		}
+		return true
+	}
+
+	arg := strings.ToLower(fields[1])
+	if arg == "0" || arg == "off" || arg == "stop" || arg == "стоп" {
+		turbo.Disable()
+		log.Printf("turbo mode disabled by admin")
+		_, _ = client.SendMessage(ctx, chatID, fmt.Sprintf(
+			"Turbo mode disabled. Back to normal mode (concurrency=%d, ffmpeg_threads=%d).",
+			cfg.Concurrency, cfg.FFmpegThreads))
+		return true
+	}
+
+	mins, err := strconv.Atoi(arg)
+	if err != nil || mins < 0 {
+		_, _ = client.SendMessage(ctx, chatID, "Usage: faster <minutes> (e.g. faster 15) or faster 0 to turn off.")
+		return true
+	}
+	if mins > cfg.TurboMaxMinutes {
+		mins = cfg.TurboMaxMinutes
+	}
+
+	turbo.Enable(time.Duration(mins) * time.Minute)
+	log.Printf("turbo mode enabled for %d min (concurrency=%d, ffmpeg_threads=%d, fast_preset=%v)",
+		mins, cfg.TurboConcurrency, cfg.TurboFFmpegThreads, cfg.TurboFastPreset)
+	_, _ = client.SendMessage(ctx, chatID, fmt.Sprintf(
+		"Turbo mode enabled for %d min (concurrency=%d, ffmpeg_threads=%d, fast_preset=%v).",
+		mins, cfg.TurboConcurrency, cfg.TurboFFmpegThreads, cfg.TurboFastPreset))
+	return true
+}
+
+func cleanupStaleTempDirs() {
+	tmpDir := os.TempDir()
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "telestbot1-") {
+			_ = os.RemoveAll(filepath.Join(tmpDir, e.Name()))
+		}
+	}
 }
 
 func extractPackName(msg *tg.Message) (string, bool) {
@@ -155,21 +388,21 @@ func handlePack(
 	cfg *config.Config,
 	client *tg.Client,
 	conv *converter.Converter,
-	chatID int64,
-	setName string,
+	turbo *turboController,
+	task packTask,
 ) {
-	statusMsg, err := client.SendMessage(ctx, chatID, fmt.Sprintf("Fetching sticker pack %s...", setName))
-	if err != nil {
-		log.Printf("send status error: %v", err)
-		return
-	}
+	chatID := task.chatID
+	setName := task.setName
+
 	updateStatus := func(text string) {
-		if err := client.EditMessageText(ctx, chatID, statusMsg.MessageID, text); err != nil {
+		if err := client.EditMessageText(ctx, chatID, task.statusID, text); err != nil {
 			if !strings.Contains(err.Error(), "message is not modified") {
 				log.Printf("edit status error: %v", err)
 			}
 		}
 	}
+
+	updateStatus(fmt.Sprintf("Fetching sticker pack %s...", setName))
 
 	set, err := client.GetStickerSet(ctx, setName)
 	if err != nil {
@@ -205,13 +438,6 @@ func handlePack(
 	var doneCount atomic.Int64
 	var failedCount atomic.Int64
 
-	type job struct {
-		idx     int
-		sticker tg.Sticker
-	}
-	jobs := make(chan job)
-	var workers sync.WaitGroup
-
 	progressDone := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
@@ -227,38 +453,35 @@ func handlePack(
 				cur := doneCount.Load()
 				if cur != lastReported {
 					lastReported = cur
-					updateStatus(fmt.Sprintf("Pack %q: processed %d / %d...", set.Title, cur, total))
+					modeTag := ""
+					if active, _ := turbo.Status(); active {
+						modeTag = " [TURBO]"
+					}
+					updateStatus(fmt.Sprintf("Pack %q: processed %d / %d...%s", set.Title, cur, total, modeTag))
 				}
 			}
 		}
 	}()
 
-	for w := 0; w < cfg.Concurrency; w++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for j := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				if err := processOne(ctx, client, conv, j.idx, j.sticker, srcDir, outDir, scratchDir); err != nil {
-					log.Printf("pack=%s sticker=%03d error: %v", set.Name, j.idx, err)
-					failedCount.Add(1)
-				}
-				doneCount.Add(1)
-			}
-		}()
-	}
-
-enqueueLoop:
+	var workers sync.WaitGroup
 	for i, st := range set.Stickers {
-		select {
-		case jobs <- job{idx: i + 1, sticker: st}:
-		case <-ctx.Done():
-			break enqueueLoop
+		opts, err := turbo.Acquire(ctx)
+		if err != nil {
+			break
 		}
+
+		workers.Add(1)
+		go func(idx int, sticker tg.Sticker, runOpts converter.RuntimeOpts) {
+			defer workers.Done()
+			defer turbo.Release()
+
+			if err := processOne(ctx, client, conv, idx, sticker, srcDir, outDir, scratchDir, runOpts); err != nil {
+				log.Printf("pack=%s sticker=%03d error: %v", set.Name, idx, err)
+				failedCount.Add(1)
+			}
+			doneCount.Add(1)
+		}(i+1, st, opts)
 	}
-	close(jobs)
 	workers.Wait()
 	close(progressDone)
 
@@ -303,6 +526,7 @@ func processOne(
 	idx int,
 	st tg.Sticker,
 	srcDir, outDir, scratchDir string,
+	opts converter.RuntimeOpts,
 ) error {
 	fi, err := client.GetFile(ctx, st.FileID)
 	if err != nil {
@@ -333,5 +557,5 @@ func processOne(
 		return fmt.Errorf("download: %w", err)
 	}
 
-	return conv.ProcessSticker(ctx, idx, kind, srcPath, outDir, scratchDir)
+	return conv.ProcessSticker(ctx, idx, kind, srcPath, outDir, scratchDir, opts)
 }

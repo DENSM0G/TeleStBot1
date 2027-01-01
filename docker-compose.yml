@@ -5,5 +5,3 @@ services:
     restart: unless-stopped
     env_file:
       - .env
-    tmpfs:
-      - /tmp:size=512M

@@ -49,7 +49,8 @@ type Message struct {
 }
 
 type User struct {
-	ID int64 `json:"id"`
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
 }
 
 type Chat struct {

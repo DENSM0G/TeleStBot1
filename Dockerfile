@@ -35,11 +35,13 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates ffmpeg zlib1g libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -r -u 10001 -s /usr/sbin/nologin botuser
+    && useradd -r -u 10001 -s /usr/sbin/nologin botuser \
+    && install -d -m 755 -o botuser -g botuser /var/cache/telestbot1
 
 COPY --from=rlottie-builder /usr/local/bin/tgs2raw /usr/local/bin/tgs2raw
 COPY --from=go-builder /usr/local/bin/telestbot1 /usr/local/bin/telestbot1
 
+ENV TMPDIR=/var/cache/telestbot1
 USER botuser
-WORKDIR /tmp
+WORKDIR /var/cache/telestbot1
 ENTRYPOINT ["/usr/local/bin/telestbot1"]

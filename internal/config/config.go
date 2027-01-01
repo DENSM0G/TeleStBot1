@@ -29,21 +29,26 @@ func (f Formats) AnyEnabled() bool {
 }
 
 type Config struct {
-	BotToken       string
-	AllowedUsers   map[int64]struct{}
-	ProxyURL       string
-	Formats        Formats
-	MergeArchives  bool
-	MaxArchiveMB   int
-	PackNameMaxLen int
-	RenderSize     int
-	PreviewFrame   string // "first" | "middle"
-	MP4BgColor     string // hex RRGGBB
-	Concurrency    int
-	FFmpegThreads  int
-	Tgs2RawBin     string
-	FFmpegBin      string
-	FFprobeBin     string
+	BotToken           string
+	AllowedUsers       map[int64]struct{}
+	AdminUsers         map[int64]struct{}
+	ProxyURL           string
+	Formats            Formats
+	MergeArchives      bool
+	MaxArchiveMB       int
+	PackNameMaxLen     int
+	RenderSize         int
+	PreviewFrame       string // "first" | "middle"
+	MP4BgColor         string // hex RRGGBB
+	Concurrency        int
+	FFmpegThreads      int
+	TurboConcurrency   int
+	TurboFFmpegThreads int
+	TurboMaxMinutes    int
+	TurboFastPreset    bool
+	Tgs2RawBin         string
+	FFmpegBin          string
+	FFprobeBin         string
 }
 
 func Load() (*Config, error) {
@@ -59,9 +64,15 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid ALLOWED_USERS: %w", err)
 	}
 
+	admins, err := parseIDSet(os.Getenv("ADMIN_USERS"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid ADMIN_USERS: %w", err)
+	}
+
 	cfg := &Config{
 		BotToken:     token,
 		AllowedUsers: allowed,
+		AdminUsers:   admins,
 		ProxyURL:     strings.TrimSpace(os.Getenv("PROXY_URL")),
 		Formats: Formats{
 			Original: envBool("FORMAT_ORIGINAL", false),
@@ -75,17 +86,25 @@ func Load() (*Config, error) {
 			WebMAV1:  envBool("FORMAT_WEBM_AV1", false),
 			MP4:      envBool("FORMAT_MP4", false),
 		},
-		MergeArchives:  envBool("MERGE_ARCHIVES", false),
-		MaxArchiveMB:   envInt("MAX_ARCHIVE_MB", 45, 5, 49),
-		PackNameMaxLen: envInt("PACK_NAME_MAX_LEN", 50, 5, 120),
-		RenderSize:     envInt("RENDER_SIZE", 512, 64, 2048),
-		PreviewFrame:   strings.ToLower(envString("PREVIEW_FRAME", "first")),
-		MP4BgColor:     strings.TrimPrefix(strings.TrimSpace(envString("MP4_BG_COLOR", "000000")), "#"),
-		Concurrency:    envInt("CONCURRENCY", 1, 1, 8),
-		FFmpegThreads:  envInt("FFMPEG_THREADS", 2, 1, 16),
-		Tgs2RawBin:     envString("TGS2RAW_BIN", "tgs2raw"),
-		FFmpegBin:      envString("FFMPEG_BIN", "ffmpeg"),
-		FFprobeBin:     envString("FFPROBE_BIN", "ffprobe"),
+		MergeArchives:      envBool("MERGE_ARCHIVES", false),
+		MaxArchiveMB:       envInt("MAX_ARCHIVE_MB", 45, 5, 49),
+		PackNameMaxLen:     envInt("PACK_NAME_MAX_LEN", 50, 5, 120),
+		RenderSize:         envInt("RENDER_SIZE", 512, 64, 2048),
+		PreviewFrame:       strings.ToLower(envString("PREVIEW_FRAME", "first")),
+		MP4BgColor:         strings.TrimPrefix(strings.TrimSpace(envString("MP4_BG_COLOR", "000000")), "#"),
+		Concurrency:        envInt("CONCURRENCY", 1, 1, 16),
+		FFmpegThreads:      envInt("FFMPEG_THREADS", 2, 1, 16),
+		TurboConcurrency:   envInt("TURBO_CONCURRENCY", 4, 1, 32),
+		TurboFFmpegThreads: envInt("TURBO_FFMPEG_THREADS", 2, 1, 16),
+		TurboMaxMinutes:    envInt("TURBO_MAX_MINUTES", 60, 1, 1440),
+		TurboFastPreset:    envBool("TURBO_FAST_PRESET", false),
+		Tgs2RawBin:         envString("TGS2RAW_BIN", "tgs2raw"),
+		FFmpegBin:          envString("FFMPEG_BIN", "ffmpeg"),
+		FFprobeBin:         envString("FFPROBE_BIN", "ffprobe"),
+	}
+
+	if cfg.TurboConcurrency < cfg.Concurrency {
+		cfg.TurboConcurrency = cfg.Concurrency
 	}
 
 	if !cfg.Formats.AnyEnabled() {
@@ -101,7 +120,15 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
+func (c *Config) IsAdmin(userID int64) bool {
+	_, ok := c.AdminUsers[userID]
+	return ok
+}
+
 func (c *Config) IsUserAllowed(userID int64) bool {
+	if c.IsAdmin(userID) {
+		return true
+	}
 	if len(c.AllowedUsers) == 0 {
 		return true
 	}

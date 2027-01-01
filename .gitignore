@@ -8,8 +8,8 @@
 /telestbot1.exe
 /tgs2raw
 /tgs2raw.exe
-bin/
-dist/
+/bin/
+/dist/
 
 # Temporary media & archives
 *.zip
@@ -20,7 +20,7 @@ dist/
 *.gif
 *.mp4
 *.png
-tmp/
+/tmp/
 
 # IDE & OS
 .vscode/

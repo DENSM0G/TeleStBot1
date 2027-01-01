@@ -25,6 +25,11 @@ const (
 	KindVideoWebM
 )
 
+type RuntimeOpts struct {
+	FFmpegThreads int
+	FastPreset    bool
+}
+
 type Converter struct {
 	cfg *config.Config
 }
@@ -40,7 +45,12 @@ func (c *Converter) ProcessSticker(
 	srcPath string,
 	outRoot string,
 	scratchDir string,
+	opts RuntimeOpts,
 ) error {
+	if opts.FFmpegThreads <= 0 {
+		opts.FFmpegThreads = c.cfg.FFmpegThreads
+	}
+
 	num := fmt.Sprintf("%03d", index)
 
 	if c.cfg.Formats.Original {
@@ -53,17 +63,17 @@ func (c *Converter) ProcessSticker(
 
 	switch kind {
 	case KindStaticWebP:
-		return c.processStaticWebP(ctx, num, srcPath, outRoot)
+		return c.processStaticWebP(ctx, num, srcPath, outRoot, opts)
 	case KindAnimatedTGS:
-		return c.processTGS(ctx, num, srcPath, outRoot, scratchDir)
+		return c.processTGS(ctx, num, srcPath, outRoot, scratchDir, opts)
 	case KindVideoWebM:
-		return c.processWebM(ctx, num, srcPath, outRoot)
+		return c.processWebM(ctx, num, srcPath, outRoot, opts)
 	default:
 		return fmt.Errorf("unsupported source kind: %d", kind)
 	}
 }
 
-func (c *Converter) processStaticWebP(ctx context.Context, num, srcPath, outRoot string) error {
+func (c *Converter) processStaticWebP(ctx context.Context, num, srcPath, outRoot string, opts RuntimeOpts) error {
 	if c.cfg.Formats.WebP {
 		dst := filepath.Join(outRoot, "webp", fmt.Sprintf("%s_webp.webp", num))
 		if err := copyFile(srcPath, dst); err != nil {
@@ -75,7 +85,7 @@ func (c *Converter) processStaticWebP(ctx context.Context, num, srcPath, outRoot
 		if err := ensureParent(dst); err != nil {
 			return err
 		}
-		err := c.runFFmpeg(ctx,
+		err := c.runFFmpeg(ctx, opts,
 			"-i", srcPath,
 			"-frames:v", "1",
 			dst,
@@ -87,11 +97,18 @@ func (c *Converter) processStaticWebP(ctx context.Context, num, srcPath, outRoot
 	return nil
 }
 
-func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scratchDir string) error {
+func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scratchDir string, opts RuntimeOpts) error {
 	f := c.cfg.Formats
 	need60 := f.WebP || f.WebMVP9 || f.WebMAV1 || f.APNG || f.MP4
 	need30Or15 := f.GIF30 || f.GIF15
 	needMainPass := need60 || need30Or15 || (f.PNG && !f.GIF50)
+
+	webpComp := "4"
+	x264Preset := "medium"
+	if opts.FastPreset {
+		webpComp = "1"
+		x264Preset = "veryfast"
+	}
 
 	var mainRawPath string
 	var mainFPS int
@@ -124,7 +141,7 @@ func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scrat
 
 		if f.APNG {
 			dst := filepath.Join(outRoot, "apng", fmt.Sprintf("%s_apng.png", num))
-			if err := c.encodeFromRaw(ctx, mainRawPath, mainFPS, dst,
+			if err := c.encodeFromRaw(ctx, opts, mainRawPath, mainFPS, dst,
 				"-f", "apng", "-plays", "0", "-pix_fmt", "rgba",
 			); err != nil {
 				return fmt.Errorf("tgs to apng: %w", err)
@@ -133,8 +150,8 @@ func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scrat
 
 		if f.WebP {
 			dst := filepath.Join(outRoot, "webp", fmt.Sprintf("%s_webp.webp", num))
-			if err := c.encodeFromRaw(ctx, mainRawPath, mainFPS, dst,
-				"-c:v", "libwebp_anim", "-quality", "90", "-compression_level", "4", "-loop", "0",
+			if err := c.encodeFromRaw(ctx, opts, mainRawPath, mainFPS, dst,
+				"-c:v", "libwebp_anim", "-quality", "90", "-compression_level", webpComp, "-loop", "0",
 			); err != nil {
 				return fmt.Errorf("tgs to webp: %w", err)
 			}
@@ -142,17 +159,21 @@ func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scrat
 
 		if f.WebMVP9 {
 			dst := filepath.Join(outRoot, "webm_vp9", fmt.Sprintf("%s_vp9.webm", num))
-			if err := c.encodeFromRaw(ctx, mainRawPath, mainFPS, dst,
+			vp9Args := []string{
 				"-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-crf", "20", "-b:v", "0",
 				"-auto-alt-ref", "0", "-row-mt", "1", "-an",
-			); err != nil {
+			}
+			if opts.FastPreset {
+				vp9Args = append(vp9Args, "-cpu-used", "4")
+			}
+			if err := c.encodeFromRaw(ctx, opts, mainRawPath, mainFPS, dst, vp9Args...); err != nil {
 				return fmt.Errorf("tgs to webm_vp9: %w", err)
 			}
 		}
 
 		if f.WebMAV1 {
 			dst := filepath.Join(outRoot, "webm_av1", fmt.Sprintf("%s_av1.webm", num))
-			if err := c.encodeFromRaw(ctx, mainRawPath, mainFPS, dst,
+			if err := c.encodeFromRaw(ctx, opts, mainRawPath, mainFPS, dst,
 				"-vf", c.solidBgFilter(false),
 				"-c:v", "libaom-av1", "-crf", "28", "-b:v", "0", "-cpu-used", "6", "-row-mt", "1", "-an",
 			); err != nil {
@@ -162,9 +183,9 @@ func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scrat
 
 		if f.MP4 {
 			dst := filepath.Join(outRoot, "mp4", fmt.Sprintf("%s_mp4.mp4", num))
-			if err := c.encodeFromRaw(ctx, mainRawPath, mainFPS, dst,
+			if err := c.encodeFromRaw(ctx, opts, mainRawPath, mainFPS, dst,
 				"-vf", c.solidBgFilter(true),
-				"-c:v", "libx264", "-crf", "18", "-preset", "medium",
+				"-c:v", "libx264", "-crf", "18", "-preset", x264Preset,
 				"-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
 			); err != nil {
 				return fmt.Errorf("tgs to mp4: %w", err)
@@ -173,14 +194,14 @@ func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scrat
 
 		if f.GIF30 {
 			dst := filepath.Join(outRoot, "gif_30fps", fmt.Sprintf("%s_30fps.gif", num))
-			if err := c.encodeGIFFromRaw(ctx, mainRawPath, mainFPS, 30, []uint16{3, 3, 4}, dst); err != nil {
+			if err := c.encodeGIFFromRaw(ctx, opts, mainRawPath, mainFPS, 30, []uint16{3, 3, 4}, dst); err != nil {
 				return fmt.Errorf("tgs to gif_30fps: %w", err)
 			}
 		}
 
 		if f.GIF15 {
 			dst := filepath.Join(outRoot, "gif_15fps", fmt.Sprintf("%s_15fps.gif", num))
-			if err := c.encodeGIFFromRaw(ctx, mainRawPath, mainFPS, 15, []uint16{6, 7, 7}, dst); err != nil {
+			if err := c.encodeGIFFromRaw(ctx, opts, mainRawPath, mainFPS, 15, []uint16{6, 7, 7}, dst); err != nil {
 				return fmt.Errorf("tgs to gif_15fps: %w", err)
 			}
 		}
@@ -204,7 +225,7 @@ func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scrat
 		}
 
 		dst := filepath.Join(outRoot, "gif_50fps", fmt.Sprintf("%s_50fps.gif", num))
-		if err := c.encodeGIFFromRaw(ctx, raw50Path, 50, 50, []uint16{2}, dst); err != nil {
+		if err := c.encodeGIFFromRaw(ctx, opts, raw50Path, 50, 50, []uint16{2}, dst); err != nil {
 			return fmt.Errorf("tgs to gif_50fps: %w", err)
 		}
 	}
@@ -212,8 +233,15 @@ func (c *Converter) processTGS(ctx context.Context, num, srcPath, outRoot, scrat
 	return nil
 }
 
-func (c *Converter) processWebM(ctx context.Context, num, srcPath, outRoot string) error {
+func (c *Converter) processWebM(ctx context.Context, num, srcPath, outRoot string, opts RuntimeOpts) error {
 	f := c.cfg.Formats
+
+	webpComp := "4"
+	x264Preset := "medium"
+	if opts.FastPreset {
+		webpComp = "1"
+		x264Preset = "veryfast"
+	}
 
 	// Direct copy without re-encoding
 	if f.WebMVP9 {
@@ -225,14 +253,14 @@ func (c *Converter) processWebM(ctx context.Context, num, srcPath, outRoot strin
 
 	if f.PNG {
 		dst := filepath.Join(outRoot, "png", fmt.Sprintf("%s_preview.png", num))
-		if err := c.extractWebMPreviewPNG(ctx, srcPath, dst); err != nil {
+		if err := c.extractWebMPreviewPNG(ctx, opts, srcPath, dst); err != nil {
 			return fmt.Errorf("webm preview png: %w", err)
 		}
 	}
 
 	if f.APNG {
 		dst := filepath.Join(outRoot, "apng", fmt.Sprintf("%s_apng.png", num))
-		if err := c.encodeFromWebM(ctx, srcPath, dst,
+		if err := c.encodeFromWebM(ctx, opts, srcPath, dst,
 			"-f", "apng", "-plays", "0", "-pix_fmt", "rgba", "-an",
 		); err != nil {
 			return fmt.Errorf("webm to apng: %w", err)
@@ -241,8 +269,8 @@ func (c *Converter) processWebM(ctx context.Context, num, srcPath, outRoot strin
 
 	if f.WebP {
 		dst := filepath.Join(outRoot, "webp", fmt.Sprintf("%s_webp.webp", num))
-		if err := c.encodeFromWebM(ctx, srcPath, dst,
-			"-c:v", "libwebp_anim", "-quality", "90", "-compression_level", "4", "-loop", "0", "-an",
+		if err := c.encodeFromWebM(ctx, opts, srcPath, dst,
+			"-c:v", "libwebp_anim", "-quality", "90", "-compression_level", webpComp, "-loop", "0", "-an",
 		); err != nil {
 			return fmt.Errorf("webm to webp: %w", err)
 		}
@@ -250,7 +278,7 @@ func (c *Converter) processWebM(ctx context.Context, num, srcPath, outRoot strin
 
 	if f.WebMAV1 {
 		dst := filepath.Join(outRoot, "webm_av1", fmt.Sprintf("%s_av1.webm", num))
-		if err := c.encodeFromWebM(ctx, srcPath, dst,
+		if err := c.encodeFromWebM(ctx, opts, srcPath, dst,
 			"-vf", c.solidBgFilter(false),
 			"-c:v", "libaom-av1", "-crf", "28", "-b:v", "0", "-cpu-used", "6", "-row-mt", "1", "-an",
 		); err != nil {
@@ -260,9 +288,9 @@ func (c *Converter) processWebM(ctx context.Context, num, srcPath, outRoot strin
 
 	if f.MP4 {
 		dst := filepath.Join(outRoot, "mp4", fmt.Sprintf("%s_mp4.mp4", num))
-		if err := c.encodeFromWebM(ctx, srcPath, dst,
+		if err := c.encodeFromWebM(ctx, opts, srcPath, dst,
 			"-vf", c.solidBgFilter(true),
-			"-c:v", "libx264", "-crf", "18", "-preset", "medium",
+			"-c:v", "libx264", "-crf", "18", "-preset", x264Preset,
 			"-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
 		); err != nil {
 			return fmt.Errorf("webm to mp4: %w", err)
@@ -271,19 +299,19 @@ func (c *Converter) processWebM(ctx context.Context, num, srcPath, outRoot strin
 
 	if f.GIF50 {
 		dst := filepath.Join(outRoot, "gif_50fps", fmt.Sprintf("%s_50fps.gif", num))
-		if err := c.encodeGIFFromWebM(ctx, srcPath, 50, []uint16{2}, dst); err != nil {
+		if err := c.encodeGIFFromWebM(ctx, opts, srcPath, 50, []uint16{2}, dst); err != nil {
 			return fmt.Errorf("webm to gif_50fps: %w", err)
 		}
 	}
 	if f.GIF30 {
 		dst := filepath.Join(outRoot, "gif_30fps", fmt.Sprintf("%s_30fps.gif", num))
-		if err := c.encodeGIFFromWebM(ctx, srcPath, 30, []uint16{3, 3, 4}, dst); err != nil {
+		if err := c.encodeGIFFromWebM(ctx, opts, srcPath, 30, []uint16{3, 3, 4}, dst); err != nil {
 			return fmt.Errorf("webm to gif_30fps: %w", err)
 		}
 	}
 	if f.GIF15 {
 		dst := filepath.Join(outRoot, "gif_15fps", fmt.Sprintf("%s_15fps.gif", num))
-		if err := c.encodeGIFFromWebM(ctx, srcPath, 15, []uint16{6, 7, 7}, dst); err != nil {
+		if err := c.encodeGIFFromWebM(ctx, opts, srcPath, 15, []uint16{6, 7, 7}, dst); err != nil {
 			return fmt.Errorf("webm to gif_15fps: %w", err)
 		}
 	}
@@ -355,7 +383,7 @@ func (c *Converter) extractRawPreviewPNG(rawPath string, totalFrames int, dstPat
 	return enc.Encode(out, img)
 }
 
-func (c *Converter) extractWebMPreviewPNG(ctx context.Context, srcPath, dstPath string) error {
+func (c *Converter) extractWebMPreviewPNG(ctx context.Context, opts RuntimeOpts, srcPath, dstPath string) error {
 	if err := ensureParent(dstPath); err != nil {
 		return err
 	}
@@ -366,7 +394,7 @@ func (c *Converter) extractWebMPreviewPNG(ctx context.Context, srcPath, dstPath 
 		}
 	}
 	args = append(args, "-frames:v", "1", "-pix_fmt", "rgba", dstPath)
-	return c.runFFmpeg(ctx, args...)
+	return c.runFFmpeg(ctx, opts, args...)
 }
 
 func (c *Converter) probeDuration(ctx context.Context, srcPath string) float64 {
@@ -389,7 +417,7 @@ func (c *Converter) probeDuration(ctx context.Context, srcPath string) float64 {
 	return val
 }
 
-func (c *Converter) encodeFromRaw(ctx context.Context, rawPath string, srcFPS int, dstPath string, extra ...string) error {
+func (c *Converter) encodeFromRaw(ctx context.Context, opts RuntimeOpts, rawPath string, srcFPS int, dstPath string, extra ...string) error {
 	if err := ensureParent(dstPath); err != nil {
 		return err
 	}
@@ -403,10 +431,10 @@ func (c *Converter) encodeFromRaw(ctx context.Context, rawPath string, srcFPS in
 	}
 	args = append(args, extra...)
 	args = append(args, dstPath)
-	return c.runFFmpeg(ctx, args...)
+	return c.runFFmpeg(ctx, opts, args...)
 }
 
-func (c *Converter) encodeFromWebM(ctx context.Context, srcPath, dstPath string, extra ...string) error {
+func (c *Converter) encodeFromWebM(ctx context.Context, opts RuntimeOpts, srcPath, dstPath string, extra ...string) error {
 	if err := ensureParent(dstPath); err != nil {
 		return err
 	}
@@ -414,10 +442,10 @@ func (c *Converter) encodeFromWebM(ctx context.Context, srcPath, dstPath string,
 	args := []string{"-c:v", "libvpx-vp9", "-i", srcPath}
 	args = append(args, extra...)
 	args = append(args, dstPath)
-	return c.runFFmpeg(ctx, args...)
+	return c.runFFmpeg(ctx, opts, args...)
 }
 
-func (c *Converter) encodeGIFFromRaw(ctx context.Context, rawPath string, srcFPS, targetFPS int, delays []uint16, dstPath string) error {
+func (c *Converter) encodeGIFFromRaw(ctx context.Context, opts RuntimeOpts, rawPath string, srcFPS, targetFPS int, delays []uint16, dstPath string) error {
 	var selectExpr string
 	switch {
 	case srcFPS == targetFPS:
@@ -434,7 +462,7 @@ func (c *Converter) encodeGIFFromRaw(ctx context.Context, rawPath string, srcFPS
 		selectExpr,
 	)
 
-	if err := c.encodeFromRaw(ctx, rawPath, srcFPS, dstPath,
+	if err := c.encodeFromRaw(ctx, opts, rawPath, srcFPS, dstPath,
 		"-filter_complex", fc,
 		"-loop", "0",
 	); err != nil {
@@ -443,12 +471,12 @@ func (c *Converter) encodeGIFFromRaw(ctx context.Context, rawPath string, srcFPS
 	return patchGIFDelays(dstPath, delays)
 }
 
-func (c *Converter) encodeGIFFromWebM(ctx context.Context, srcPath string, targetFPS int, delays []uint16, dstPath string) error {
+func (c *Converter) encodeGIFFromWebM(ctx context.Context, opts RuntimeOpts, srcPath string, targetFPS int, delays []uint16, dstPath string) error {
 	fc := fmt.Sprintf(
 		"[0:v]fps=%d,split[s0][s1];[s0]palettegen=max_colors=256:reserve_transparent=1:stats_mode=full[p];[s1][p]paletteuse=dither=sierra2_4a:alpha_threshold=128",
 		targetFPS,
 	)
-	if err := c.encodeFromWebM(ctx, srcPath, dstPath,
+	if err := c.encodeFromWebM(ctx, opts, srcPath, dstPath,
 		"-filter_complex", fc,
 		"-loop", "0",
 		"-an",
@@ -469,11 +497,11 @@ func (c *Converter) solidBgFilter(evenPad bool) string {
 	return f + ",format=yuv420p"
 }
 
-func (c *Converter) runFFmpeg(ctx context.Context, args ...string) error {
+func (c *Converter) runFFmpeg(ctx context.Context, opts RuntimeOpts, args ...string) error {
 	fullArgs := append([]string{
 		"-y",
 		"-v", "error",
-		"-threads", strconv.Itoa(c.cfg.FFmpegThreads),
+		"-threads", strconv.Itoa(opts.FFmpegThreads),
 	}, args...)
 
 	cmd := exec.CommandContext(ctx, c.cfg.FFmpegBin, fullArgs...)

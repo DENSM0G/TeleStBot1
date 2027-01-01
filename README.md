@@ -17,52 +17,23 @@ Designed for minimal idle footprint (~10–20 MB RAM) inside a Proxmox LXC conta
   - `https://t.me/addemoji/<name>`
   - `tg://addstickers?set=<name>`
   - Sending or forwarding any sticker directly to the bot
+- **FIFO Queue & Live Progress**:
+  - Multiple packs sent back-to-back are queued in strict FIFO order with instant queue position feedback.
+- **Hidden Admin Turbo Mode**:
+  - Users listed in `ADMIN_USERS` can send `faster <minutes>`, `turbo <minutes>`, or `быстрее <minutes>` to dynamically boost worker concurrency on the fly (even mid-pack). Send `faster 0` to turn it off early, or `faster` to check remaining time. Non-admins never see or know about this trigger.
+  - Built-in `/id` command prints the sender's numeric Telegram user ID (and logs it) for easy `ALLOWED_USERS` / `ADMIN_USERS` setup.
 - **Quality-first conversion pipeline**:
   - Native resolution rendering (`RENDER_SIZE=512` by default, never silently downscaled).
   - Separate `rlottie` render passes for incompatible frame rates (`60`/`30` FPS vs. `50` FPS) to avoid frame-pacing judder.
   - Exact GIF89a centisecond frame delays patched directly into Graphic Control Extensions (`2` cs for 50 FPS, `3,3,4` cs for 30 FPS, `6,7,7` cs for 15 FPS) with full-palette `palettegen` + `paletteuse`.
   - Lossless stream copy for input `.webm` → `webm_vp9` and static `.webp` → `webp`.
+  - Disk-backed `TMPDIR` (`/var/cache/telestbot1`) to avoid filling RAM-backed `/tmp` (`tmpfs` on Debian 13+).
   - ZIP archives built in `Store` mode (no redundant recompression of already compressed media).
 - **Smart archive packing & splitting**:
   - Output archives are named after the pack's display title (sanitized, capped at 50 characters) plus the exact list of included format folders.
   - Respects Telegram's ~50 MB Bot API upload limit (`MAX_ARCHIVE_MB=45` by default), splitting large folders into `_part1`, `_part2`, etc.
   - Supports both family-grouped archives (`MERGE_ARCHIVES=0`) and minimum-count merged archives (`MERGE_ARCHIVES=1`).
 - **VPN / Proxy friendly**: No built-in VPN; relies on host/container routing, with optional `PROXY_URL` or standard `HTTP_PROXY`/`HTTPS_PROXY` support.
-
----
-
-## Output Structure
-
-Files inside each enabled format folder share the same sequential numbering (`001`–`NNN`) matching the original sticker pack order:
-
-```text
-<PackDisplayName>_<formats>[_partN].zip
-├── original/
-│   ├── 001_original.tgs
-│   └── 002_original.webp
-├── png/
-│   ├── 001_preview.png      # preview frame for animated/video stickers
-│   └── 002.png              # full PNG for static stickers
-├── apng/
-│   └── 001_apng.png
-├── webp/
-│   ├── 001_webp.webp
-│   └── 002_webp.webp
-├── gif_50fps/
-│   └── 001_50fps.gif
-├── gif_30fps/
-│   └── 001_30fps.gif
-├── gif_15fps/
-│   └── 001_15fps.gif
-├── webm_vp9/
-│   └── 001_vp9.webm
-├── webm_av1/
-│   └── 001_av1.webm
-└── mp4/
-    └── 001_mp4.mp4
-```
-
-Default enabled formats: **`png`**, **`webp`**, **`gif_30fps`**, **`webm_vp9`**.
 
 ---
 
@@ -74,6 +45,7 @@ Copy `.env.example` to `.env` and configure the flags (`1` = enabled, `0` = disa
 | :--- | :--- | :--- |
 | `BOT_TOKEN` | *(required)* | Bot token from [@BotFather](https://t.me/BotFather) |
 | `ALLOWED_USERS` | *(empty)* | Optional comma-separated Telegram user IDs allowed to use the bot |
+| `ADMIN_USERS` | *(empty)* | Optional comma-separated admin IDs (unlocks `faster`/`turbo`/`быстрее` mode) |
 | `PROXY_URL` | *(empty)* | Optional HTTP/SOCKS proxy URL |
 | `FORMAT_ORIGINAL` | `0` | Include raw `.tgs` / `.webm` / `.webp` files |
 | `FORMAT_PNG` | `1` | Static `.webp` → `.png`; animated/video → `*_preview.png` |
@@ -91,8 +63,12 @@ Copy `.env.example` to `.env` and configure the flags (`1` = enabled, `0` = disa
 | `RENDER_SIZE` | `512` | Square render dimension in pixels for `.tgs` vector stickers |
 | `PREVIEW_FRAME` | `first` | Frame used for `*_preview.png`: `first` or `middle` |
 | `MP4_BG_COLOR` | `000000` | Hex fill color (`RRGGBB`) for non-transparent formats (`mp4`, `webm_av1`) |
-| `CONCURRENCY` | `1` | Number of stickers converted concurrently |
-| `FFMPEG_THREADS` | `2` | Threads per `ffmpeg` process |
+| `CONCURRENCY` | `1` | Stickers converted simultaneously in normal mode |
+| `FFMPEG_THREADS` | `2` | Threads per `ffmpeg` process in normal mode |
+| `TURBO_CONCURRENCY` | `4` | Stickers converted simultaneously in turbo mode |
+| `TURBO_FFMPEG_THREADS` | `2` | Threads per `ffmpeg` process in turbo mode |
+| `TURBO_MAX_MINUTES` | `60` | Maximum duration for one turbo activation |
+| `TURBO_FAST_PRESET` | `0` | `0` = identical ffmpeg settings; `1` = faster WebP/VP9/x264 speed presets |
 
 ---
 
@@ -106,17 +82,11 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Check logs:
-
-```bash
-docker compose logs -f
-```
-
 ---
 
 ## Native Deployment in Proxmox LXC (Debian 12/13)
 
-1. **Install build & runtime dependencies:**
+1. **Install dependencies:**
    ```bash
    apt update && apt install -y ffmpeg build-essential cmake ninja-build git ca-certificates zlib1g-dev golang
    ```
@@ -146,18 +116,17 @@ docker compose logs -f
    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /usr/local/bin/telestbot1 ./cmd/bot
    ```
 
-4. **Create an unprivileged service user and configuration:**
+4. **Create unprivileged user and `/etc/telestbot1/bot.env`:**
    ```bash
    useradd -r -s /usr/sbin/nologin stickerbot
    install -d -m 750 -o root -g stickerbot /etc/telestbot1
-   # Create a clean KEY=VALUE file without inline # comments:
    sed -E 's/[[:space:]]+#.*$//' .env.example | grep -E '^[A-Z0-9_]+=' > /etc/telestbot1/bot.env
    chown root:stickerbot /etc/telestbot1/bot.env
    chmod 640 /etc/telestbot1/bot.env
    # Edit /etc/telestbot1/bot.env and set BOT_TOKEN
    ```
 
-5. **Install and start the systemd service:**
+5. **Install and start the systemd service (uses disk-backed `/var/cache/telestbot1` as `TMPDIR`):**
    ```bash
    cp deploy/telestbot1.service /etc/systemd/system/telestbot1.service
    systemctl daemon-reload
