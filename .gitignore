@@ -1,0 +1,29 @@
+# Environment & secrets
+.env
+*.env
+!.env.example
+
+# Compiled binaries & build artifacts
+telestbot1
+telestbot1.exe
+tgs2raw
+tgs2raw.exe
+bin/
+dist/
+
+# Temporary media & archives
+*.zip
+*.rgba
+*.tgs
+*.webp
+*.webm
+*.gif
+*.mp4
+*.png
+tmp/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

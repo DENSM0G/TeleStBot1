@@ -1,0 +1,20 @@
+[Unit]
+Description=TeleStBot1 - Telegram Sticker Pack to ZIP Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stickerbot
+Group=stickerbot
+EnvironmentFile=/etc/telestbot1/bot.env
+ExecStart=/usr/local/bin/telestbot1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
