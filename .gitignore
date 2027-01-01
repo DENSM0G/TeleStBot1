@@ -4,10 +4,10 @@
 !.env.example
 
 # Compiled binaries & build artifacts
-telestbot1
-telestbot1.exe
-tgs2raw
-tgs2raw.exe
+/telestbot1
+/telestbot1.exe
+/tgs2raw
+/tgs2raw.exe
 bin/
 dist/
 
