@@ -8,18 +8,16 @@ WORKDIR /src
 RUN git clone --depth 1 https://github.com/Samsung/rlottie.git rlottie \
     && cmake -S rlottie -B rlottie/build -G Ninja \
        -DCMAKE_BUILD_TYPE=Release \
-       -DCMAKE_INSTALL_PREFIX=/opt/rlottie \
-       -DCMAKE_INSTALL_LIBDIR=lib \
+       -DCMAKE_CXX_FLAGS="-include cstdint" \
        -DBUILD_SHARED_LIBS=OFF \
        -DLOTTIE_MODULE=OFF \
        -DLOTTIE_THREAD=OFF \
-    && cmake --build rlottie/build \
-    && cmake --install rlottie/build
+    && cmake --build rlottie/build
 
 COPY tools/tgs2raw/main.cpp /src/tgs2raw.cpp
 RUN g++ -O3 -std=c++17 /src/tgs2raw.cpp \
-    -I/opt/rlottie/include \
-    /opt/rlottie/lib/librlottie.a \
+    -I/src/rlottie/inc \
+    /src/rlottie/build/librlottie.a \
     -lz -lpthread \
     -o /usr/local/bin/tgs2raw \
     && strip /usr/local/bin/tgs2raw

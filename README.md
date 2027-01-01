@@ -21,7 +21,7 @@ Designed for minimal idle footprint (~10–20 MB RAM) inside a Proxmox LXC conta
   - Native resolution rendering (`RENDER_SIZE=512` by default, never silently downscaled).
   - Separate `rlottie` render passes for incompatible frame rates (`60`/`30` FPS vs. `50` FPS) to avoid frame-pacing judder.
   - Exact GIF89a centisecond frame delays patched directly into Graphic Control Extensions (`2` cs for 50 FPS, `3,3,4` cs for 30 FPS, `6,7,7` cs for 15 FPS) with full-palette `palettegen` + `paletteuse`.
-  - Lossless stream copy (`-c copy` / raw copy) for input `.webm` → `webm_vp9` and static `.webp` → `webp`.
+  - Lossless stream copy for input `.webm` → `webm_vp9` and static `.webp` → `webp`.
   - ZIP archives built in `Store` mode (no redundant recompression of already compressed media).
 - **Smart archive packing & splitting**:
   - Output archives are named after the pack's display title (sanitized, capped at 50 characters) plus the exact list of included format folders.
@@ -114,7 +114,7 @@ docker compose logs -f
 
 ---
 
-## Native Deployment in Proxmox LXC (Debian 12)
+## Native Deployment in Proxmox LXC (Debian 12/13)
 
 1. **Install build & runtime dependencies:**
    ```bash
@@ -124,12 +124,21 @@ docker compose logs -f
 2. **Build `rlottie` and `tgs2raw`:**
    ```bash
    git clone --depth 1 https://github.com/Samsung/rlottie.git /tmp/rlottie
-   cmake -S /tmp/rlottie -B /tmp/rlottie/build -G Ninja      -DCMAKE_BUILD_TYPE=Release      -DCMAKE_INSTALL_PREFIX=/opt/rlottie      -DCMAKE_INSTALL_LIBDIR=lib      -DBUILD_SHARED_LIBS=OFF      -DLOTTIE_MODULE=OFF      -DLOTTIE_THREAD=OFF
+   cmake -S /tmp/rlottie -B /tmp/rlottie/build -G Ninja \
+     -DCMAKE_BUILD_TYPE=Release \
+     -DCMAKE_CXX_FLAGS="-include cstdint" \
+     -DBUILD_SHARED_LIBS=OFF \
+     -DLOTTIE_MODULE=OFF \
+     -DLOTTIE_THREAD=OFF
    cmake --build /tmp/rlottie/build
-   cmake --install /tmp/rlottie/build
 
-   g++ -O3 -std=c++17 tools/tgs2raw/main.cpp      -I/opt/rlottie/include      /opt/rlottie/lib/librlottie.a      -lz -lpthread      -o /usr/local/bin/tgs2raw
+   g++ -O3 -std=c++17 tools/tgs2raw/main.cpp \
+     -I/tmp/rlottie/inc \
+     /tmp/rlottie/build/librlottie.a \
+     -lz -lpthread \
+     -o /usr/local/bin/tgs2raw
    strip /usr/local/bin/tgs2raw
+   rm -rf /tmp/rlottie
    ```
 
 3. **Build the Go bot binary:**
@@ -141,7 +150,8 @@ docker compose logs -f
    ```bash
    useradd -r -s /usr/sbin/nologin stickerbot
    install -d -m 750 -o root -g stickerbot /etc/telestbot1
-   cp .env.example /etc/telestbot1/bot.env
+   # Create a clean KEY=VALUE file without inline # comments:
+   sed -E 's/[[:space:]]+#.*$//' .env.example | grep -E '^[A-Z0-9_]+=' > /etc/telestbot1/bot.env
    chown root:stickerbot /etc/telestbot1/bot.env
    chmod 640 /etc/telestbot1/bot.env
    # Edit /etc/telestbot1/bot.env and set BOT_TOKEN

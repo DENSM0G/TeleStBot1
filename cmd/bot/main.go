@@ -200,7 +200,7 @@ func handlePack(
 	}
 
 	total := len(set.Stickers)
-	updateStatus(fmt.Sprintf("Pack "%s" (%d items) — starting conversion...", set.Title, total))
+	updateStatus(fmt.Sprintf("Pack %q (%d items) — starting conversion...", set.Title, total))
 
 	var doneCount atomic.Int64
 	var failedCount atomic.Int64
@@ -227,7 +227,7 @@ func handlePack(
 				cur := doneCount.Load()
 				if cur != lastReported {
 					lastReported = cur
-					updateStatus(fmt.Sprintf("Pack "%s": processed %d / %d...", set.Title, cur, total))
+					updateStatus(fmt.Sprintf("Pack %q: processed %d / %d...", set.Title, cur, total))
 				}
 			}
 		}
@@ -266,7 +266,7 @@ enqueueLoop:
 		return
 	}
 
-	updateStatus(fmt.Sprintf("Pack "%s": building ZIP archive(s)...", set.Title))
+	updateStatus(fmt.Sprintf("Pack %q: building ZIP archive(s)...", set.Title))
 
 	packPrefix := packer.SanitizePackName(set.Title, set.Name, cfg.PackNameMaxLen)
 	archives, err := packer.BuildArchives(outDir, archiveDir, packPrefix, cfg.MaxArchiveBytes(), cfg.MergeArchives)
@@ -275,7 +275,7 @@ enqueueLoop:
 		return
 	}
 
-	updateStatus(fmt.Sprintf("Pack "%s": uploading %d archive(s)...", set.Title, len(archives)))
+	updateStatus(fmt.Sprintf("Pack %q: uploading %d archive(s)...", set.Title, len(archives)))
 
 	for i, ar := range archives {
 		caption := fmt.Sprintf("%s (%d/%d)", set.Title, i+1, len(archives))
@@ -288,10 +288,10 @@ enqueueLoop:
 
 	failed := failedCount.Load()
 	if failed > 0 {
-		updateStatus(fmt.Sprintf("Done! "%s" sent (%d archive(s), %d/%d items failed).",
+		updateStatus(fmt.Sprintf("Done! %q sent (%d archive(s), %d/%d items failed).",
 			set.Title, len(archives), failed, total))
 	} else {
-		updateStatus(fmt.Sprintf("Done! "%s" (%d items) sent in %d archive(s).",
+		updateStatus(fmt.Sprintf("Done! %q (%d items) sent in %d archive(s).",
 			set.Title, total, len(archives)))
 	}
 }
